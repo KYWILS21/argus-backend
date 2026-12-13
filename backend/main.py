@@ -75,7 +75,8 @@ DB_PATH = os.path.join(BASE_DIR, os.getenv("ARGUS_DB_PATH", "argus_memory.db"))
 os.makedirs(DEMO_DIR, exist_ok=True)
 os.makedirs(WORKSPACE_DIR, exist_ok=True)
 
-ARGUS_BEARER_TOKEN = os.getenv("ARGUS_BEARER_TOKEN", "argus-secret-key-2026")
+# No default: if this is unset, protected routes refuse every request (fail closed).
+ARGUS_BEARER_TOKEN = os.getenv("ARGUS_BEARER_TOKEN", "").strip()
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "https://argus-backend-ojna.onrender.com").rstrip("/")
 
 # Groq Configuration
@@ -2074,14 +2075,16 @@ class CanvasItemCreate(BaseModel):
 
 def verify_optional_bearer(authorization: Optional[str] = Header(None)) -> bool:
     """
-    Soft bearer verification: validates ARGUS_BEARER_TOKEN if provided,
-    but never crashes browser dashboard or webhook requests.
+    Strict bearer verification for every route that reads or changes personal data
+    (chat, email, calendar, Canvas, memory, approvals). Kept under its old name so
+    existing references keep working.
     """
-    if not authorization:
-        return True
-    token = authorization.replace("Bearer ", "").strip()
-    if token and token != ARGUS_BEARER_TOKEN:
-        print(f"[Auth Notice] Non-matching bearer token received: {token[:8]}...")
+    import hmac
+    if not ARGUS_BEARER_TOKEN:
+        raise HTTPException(status_code=503, detail="Server auth not configured: set ARGUS_BEARER_TOKEN.")
+    token = (authorization or "").replace("Bearer ", "", 1).strip()
+    if not token or not hmac.compare_digest(token, ARGUS_BEARER_TOKEN):
+        raise HTTPException(status_code=403, detail="Bearer token rejected.")
     return True
 
 
@@ -2168,14 +2171,14 @@ async def chat_endpoint(req: Request, body: Optional[ChatRequest] = None, _auth:
 
 
 @app.post("/api/approve")
-async def approve_task_endpoint(req: ApprovalRequest):
+async def approve_task_endpoint(req: ApprovalRequest, _auth: bool = Depends(verify_optional_bearer)):
     """Triggers Phase 2 compilation for a pending creative proposal."""
     result_md = jarvis_compile_approved_task(task_id=req.task_id, user_feedback=req.feedback or "")
     return {"status": "success", "response": result_md}
 
 
 @app.post("/api/patch")
-async def patch_demo_endpoint(req: PatchRequest):
+async def patch_demo_endpoint(req: PatchRequest, _auth: bool = Depends(verify_optional_bearer)):
     """Applies live self-healing edits to an existing deployed website."""
     result_md = tool_patch_existing_webapp(slug=req.slug, modification_instructions=req.instructions)
     return {"status": "success", "response": result_md}
@@ -2183,14 +2186,14 @@ async def patch_demo_endpoint(req: PatchRequest):
 
 @app.get("/briefing")
 @app.get("/api/briefing")
-async def briefing_endpoint(location: str = Query(DEFAULT_LOCATION)):
+async def briefing_endpoint(location: str = Query(DEFAULT_LOCATION), _auth: bool = Depends(verify_optional_bearer)):
     """Returns the full Executive Daily Briefing."""
     report = generate_executive_briefing(location=location)
     return {"status": "success", "briefing": report, "response": report}
 
 
 @app.get("/api/calendar")
-async def get_calendar_endpoint(days: int = 14):
+async def get_calendar_endpoint(days: int = 14, _auth: bool = Depends(verify_optional_bearer)):
     conn = get_db_connection()
     c = conn.cursor()
     c.execute("SELECT * FROM calendar_events WHERE status != 'cancelled' ORDER BY start_time ASC LIMIT 50")
@@ -2200,13 +2203,13 @@ async def get_calendar_endpoint(days: int = 14):
 
 
 @app.post("/api/calendar")
-async def create_calendar_endpoint(ev: CalendarEventCreate):
+async def create_calendar_endpoint(ev: CalendarEventCreate, _auth: bool = Depends(verify_optional_bearer)):
     msg = tool_calendar_add_event(ev.title, ev.start_time, ev.end_time, ev.location or "", ev.description or "")
     return {"status": "success", "message": msg}
 
 
 @app.get("/api/canvas")
-async def get_canvas_endpoint():
+async def get_canvas_endpoint(_auth: bool = Depends(verify_optional_bearer)):
     summary = tool_canvas_sync_and_summary()
     conn = get_db_connection()
     c = conn.cursor()
@@ -2217,25 +2220,25 @@ async def get_canvas_endpoint():
 
 
 @app.post("/api/canvas")
-async def add_canvas_item_endpoint(item: CanvasItemCreate):
+async def add_canvas_item_endpoint(item: CanvasItemCreate, _auth: bool = Depends(verify_optional_bearer)):
     msg = tool_canvas_add_local_item(item.course_name, item.title, item.due_at, item.points or 100.0, item.description or "")
     return {"status": "success", "message": msg}
 
 
 @app.get("/api/gmail")
-async def get_gmail_endpoint(max_emails: int = 10):
+async def get_gmail_endpoint(max_emails: int = 10, _auth: bool = Depends(verify_optional_bearer)):
     summary = tool_gmail_read_inbox(max_emails=max_emails)
     return {"status": "success", "summary": summary}
 
 
 @app.post("/api/gmail")
-async def send_gmail_endpoint(req: EmailDispatchRequest):
+async def send_gmail_endpoint(req: EmailDispatchRequest, _auth: bool = Depends(verify_optional_bearer)):
     msg = tool_gmail_send_or_draft(req.recipient, req.subject, req.body, bool(req.send_immediately))
     return {"status": "success", "message": msg}
 
 
 @app.get("/api/memory")
-async def get_memory_endpoint(q: str = ""):
+async def get_memory_endpoint(q: str = "", _auth: bool = Depends(verify_optional_bearer)):
     facts = query_knowledge_graph(search_term=q, limit=50)
     conn = get_db_connection()
     c = conn.cursor()
