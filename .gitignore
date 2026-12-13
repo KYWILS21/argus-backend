@@ -1,3 +1,14 @@
 
 credentials.json
 client_secret.json
+
+# Secrets and local data: never commit
+.env
+*.env
+API Key
+*token*.json
+*.db
+*.zip
+__pycache__/
+generated_demos/
+argus_workspace/
