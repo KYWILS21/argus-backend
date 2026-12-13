@@ -2728,11 +2728,24 @@ async def argus_command_center_ui():
       out.innerText = 'â³ Executing multi-hop research & tool calls for:\\n' + text;
 
       try {{
+        let token = '';
+        try {{ token = localStorage.getItem('argus_token') || ''; }} catch (e) {{}}
+        if (!token) {{
+          token = (prompt('Enter your ARGUS access token (ARGUS_BEARER_TOKEN):') || '').trim();
+          try {{ localStorage.setItem('argus_token', token); }} catch (e) {{}}
+        }}
         const res = await fetch('/chat', {{
           method: 'POST',
-          headers: {{ 'Content-Type': 'application/json' }},
+          headers: {{ 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }},
           body: JSON.stringify({{ message: text }})
         }});
+        if (res.status === 403 || res.status === 503) {{
+          try {{ localStorage.removeItem('argus_token'); }} catch (e) {{}}
+          out.innerText = res.status === 403 ? 'Token rejected. Run the command again to re-enter it.'
+                                             : 'Server has no ARGUS_BEARER_TOKEN set on Render.';
+          status.innerText = 'Auth error';
+          return;
+        }}
         const data = await res.json();
         out.innerText = data.response || data.reply || JSON.stringify(data, null, 2);
         status.innerText = 'Completed';
