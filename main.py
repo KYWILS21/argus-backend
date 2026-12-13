@@ -247,6 +247,9 @@ def init_argus_database() -> None:
 
 init_argus_database()
 
+from argus_sites import SiteManager, clean_slug as site_clean_slug
+site_manager = SiteManager(DEMO_DIR, get_db_connection)
+
 
 def log_audit_event(action_name: str, payload: Any, status: str = "SUCCESS", execution_ms: float = 0.0) -> None:
     """Records every autonomous tool execution into the SQLite audit trail."""
@@ -1120,6 +1123,7 @@ def tool_patch_existing_webapp(slug: str, modification_instructions: str) -> str
     if "<!doctype html" not in updated_html.lower() and "<html" not in updated_html.lower():
         return "âŒ Failed to compile valid HTML patch. Existing file was left untouched."
 
+    site_manager.snapshot(clean_slug)
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(updated_html)
 
@@ -1356,6 +1360,30 @@ JARVIS_TOOL_DECLARATIONS = [
                 "properties": {}
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "site_check",
+            "description": "Run pre-publish checks (title, mobile viewport, placeholder text, alt text) on a generated website.",
+            "parameters": {"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_site_versions",
+            "description": "List saved earlier versions of a generated website.",
+            "parameters": {"type": "object", "properties": {"slug": {"type": "string"}}, "required": ["slug"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "revert_site",
+            "description": "Undo changes by restoring a website to an earlier saved version (latest snapshot if version is omitted).",
+            "parameters": {"type": "object", "properties": {"slug": {"type": "string"}, "version": {"type": "string"}}, "required": ["slug"]}
+        }
     }
 ]
 
@@ -1414,6 +1442,14 @@ def execute_jarvis_tool_call(fn_name: str, args: Dict[str, Any]) -> str:
             return tool_patch_existing_webapp(args.get("slug", ""), args.get("modification_instructions", ""))
         elif fn_name == "list_generated_demos":
             return tool_list_generated_demos()
+        elif fn_name == "site_check":
+            slug = args.get("slug", "")
+            return site_manager.format_check(slug, site_manager.check(slug))
+        elif fn_name == "list_site_versions":
+            v = site_manager.list_versions(args.get("slug", ""))
+            return "Saved versions (oldest first): " + ", ".join(v) if v else "No saved versions yet."
+        elif fn_name == "revert_site":
+            return site_manager.revert(args.get("slug", ""), args.get("version", ""))
         else:
             return f"Unknown tool `{fn_name}`."
     except Exception as e:
@@ -1815,6 +1851,7 @@ def jarvis_compile_approved_task(task_id: Optional[str] = None, user_feedback: s
     verified_html = agent_4_qa_critic_and_healer(raw_html, research_bundle)
 
     file_path = os.path.join(DEMO_DIR, f"{slug}.html")
+    site_manager.snapshot(slug)
     with open(file_path, "w", encoding="utf-8") as f:
         f.write(verified_html)
 
@@ -1905,6 +1942,23 @@ def run_jarvis_executive_agent(user_input: str, session_id: str = "default") -> 
     save_conversation_turn(session_id, "user", user_input)
     low = clean_input.lower()
 
+    # --- ROUTE 0: SITE MANAGEMENT (typed by Kyle; publishing is never left to the LLM) ---
+    site_cmd = re.match(r'^(publish|check|versions|revert)\s+([a-z0-9\-_]+)(?:\s+(.+))?$', clean_input, flags=re.I)
+    if site_cmd:
+        verb, target, extra = site_cmd.group(1).lower(), site_cmd.group(2), (site_cmd.group(3) or "").strip()
+        if verb == "publish":
+            response_md = site_manager.publish(target, allow_warnings=(extra.lower() == "anyway"))
+        elif verb == "check":
+            response_md = site_manager.format_check(target, site_manager.check(target))
+        elif verb == "versions":
+            v = site_manager.list_versions(target)
+            response_md = ("Saved versions of `%s` (oldest first):\n" % site_clean_slug(target)
+                           + "\n".join(f"- `{x}`" for x in v)) if v else "No saved versions yet."
+        else:
+            response_md = site_manager.revert(target, extra)
+        save_conversation_turn(session_id, "assistant", response_md)
+        return response_md
+
     # --- ROUTE 1: APPROVAL OR FOLLOW-UP DEPLOYMENT TRIGGER ---
     if re.search(r'\b(approve|greenlight|build it|ship it|confirm build|set it up|deploy it|give me the link|link for the demo)\b', low):
         feedback = re.sub(r'^(approve|greenlight|build\s+it|ship\s+it|confirm\s+build)[:\-\s]*', '', clean_input, flags=re.I).strip()
@@ -1949,7 +2003,8 @@ def run_jarvis_executive_agent(user_input: str, session_id: str = "default") -> 
         "Never tell the user you cannot host websites—if they ask for a website or link, tell them to use `#argus create a website for <business>` or use `list_generated_demos`.\n"
         "Available live tools: `web_search`, `read_webpage`, `image_search`, `upsert_knowledge_fact`, "
         "`calendar_list_events`, `calendar_add_event`, `calendar_delete_event`, `gmail_read_inbox`, `gmail_send_or_draft`, "
-        "`canvas_sync_and_summary`, `canvas_add_local_item`, `executive_briefing`, `patch_existing_webapp`, `list_generated_demos`.\n\n"
+        "`canvas_sync_and_summary`, `canvas_add_local_item`, `executive_briefing`, `patch_existing_webapp`, `list_generated_demos`, `site_check`, `list_site_versions`, `revert_site`.\n"
+        "You cannot publish sites yourself. To put a site on the public internet, Kyle types `publish <slug>` (add `anyway` to skip warnings).\n\n"
         f"CURRENT KNOWN FACTS IN MEMORY:\n{json.dumps(known_facts, indent=2)}"
     )
 
@@ -2246,6 +2301,55 @@ async def get_memory_endpoint(q: str = "", _auth: bool = Depends(verify_optional
     tasks = [dict(r) for r in c.fetchall()]
     conn.close()
     return {"status": "success", "facts": facts, "tasks": tasks}
+
+
+@app.get("/api/sites")
+async def list_sites_endpoint(_auth: bool = Depends(verify_optional_bearer)):
+    slugs = sorted(f[:-5] for f in os.listdir(DEMO_DIR) if f.endswith(".html"))
+    return {"status": "success", "sites": [
+        {"slug": s, "preview_url": f"{RENDER_EXTERNAL_URL}/preview/{s}",
+         "versions": len(site_manager.list_versions(s)), "deployment": site_manager.get_deployment(s)}
+        for s in slugs]}
+
+
+@app.get("/api/sites/{slug}/check")
+async def check_site_endpoint(slug: str, _auth: bool = Depends(verify_optional_bearer)):
+    return {"status": "success", **site_manager.check(slug)}
+
+
+@app.get("/api/sites/{slug}/versions")
+async def site_versions_endpoint(slug: str, _auth: bool = Depends(verify_optional_bearer)):
+    return {"status": "success", "versions": site_manager.list_versions(slug)}
+
+
+class RevertRequest(BaseModel):
+    version: Optional[str] = ""
+
+
+@app.post("/api/sites/{slug}/revert")
+async def revert_site_endpoint(slug: str, req: RevertRequest, _auth: bool = Depends(verify_optional_bearer)):
+    return {"status": "success", "message": site_manager.revert(slug, req.version or "")}
+
+
+class PublishRequest(BaseModel):
+    allow_warnings: bool = True
+
+
+@app.post("/api/sites/{slug}/publish")
+async def publish_site_endpoint(slug: str, req: PublishRequest, _auth: bool = Depends(verify_optional_bearer)):
+    return {"status": "success", "message": site_manager.publish(slug, allow_warnings=req.allow_warnings),
+            "deployment": site_manager.get_deployment(slug)}
+
+
+@app.get("/api/sites/{slug}/download")
+async def download_site_endpoint(slug: str, _auth: bool = Depends(verify_optional_bearer)):
+    from fastapi.responses import Response
+    try:
+        data = site_manager.export_zip(slug)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Site not found.")
+    return Response(content=data, media_type="application/zip",
+                    headers={"Content-Disposition": f'attachment; filename="{site_clean_slug(slug)}.zip"'})
 
 
 @app.get("/preview/{slug}", response_class=HTMLResponse)
